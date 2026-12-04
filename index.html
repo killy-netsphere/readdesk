@@ -393,7 +393,7 @@ function modelsDialog(){
   const d=$("#dlg");let rows=M.map((m)=>Object.assign({},m,{api_key:""}));
   const sr={provider:SEARCH.provider==="demo"?"":SEARCH.provider||"",url:SEARCH.url||"",api_key:"",msg:"",bad:false};
   const searchBody=()=>{const o={provider:sr.provider,url:sr.url};if(sr.api_key)o.api_key=sr.api_key;return o;};
-  const paint=()=>d.replaceChildren(
+  const paint=()=>d.replaceChildren(h("div",null,
     h("h3",{text:"Your models"}),
     h("p",{text:"Any server that speaks the OpenAI chat API: llama.cpp, vLLM, SGLang, Ollama, LM Studio and the like. Give the address without /v1. The list, and any key you type, is kept in config.json beside the program and never sent anywhere but that server."}),
     h("div",{class:"mrow mhead"},h("span",{text:"NAME"}),h("span",{text:"ADDRESS"}),h("span",{text:"MODEL (optional)"}),h("span",{text:"API KEY (optional)"}),h("span",{text:"CONTEXT"}),h("span",{text:"SEES"}),h("span")),
@@ -417,14 +417,18 @@ function modelsDialog(){
         try{await api("/api/search-config",{search:searchBody()});const j=await api("/api/search-test",{query:"open source language model"});await loadModels();sr.api_key="";
           sr.msg=j.results.length?"working: "+j.results.length+" results, first: "+j.results[0].title:"saved, but the test search returned nothing";sr.bad=!j.results.length;}
         catch(e){sr.msg=e.message;sr.bad=true;}paint();}}):null,
-      sr.msg?h("span",{style:"flex-basis:100%;color:var(--"+(sr.bad?"bad":"ok")+")",text:sr.msg}):null),
+      sr.msg?h("span",{style:"flex-basis:100%;color:var(--"+(sr.bad?"bad":"ok")+")",text:sr.msg}):null,
+      !sr.msg?h("span",{style:"flex-basis:100%;color:var(--"+(SEARCH.provider&&SEARCH.provider!=="demo"?"ok":"mute")+")",text:SEARCH.provider&&SEARCH.provider!=="demo"?
+        "✓ Set up: "+({searxng:"SearXNG",brave:"Brave Search API",tavily:"Tavily API"}[SEARCH.provider]||SEARCH.provider)+(SEARCH.provider==="searxng"?" at "+SEARCH.url:" · key saved")+". The “Look things up” switch is beside the models."
+        :DEMO?"The demo uses a pretend search source.":"No search source is set."}):null),
     h("div",{class:"row"},
       h("button",{class:"btn go",type:"button",style:"margin-left:auto",disabled:DEMO,text:DEMO?"The demo's list is fixed":"Save",onclick:async()=>{
         try{if(!sr.provider&&SEARCH.provider)await api("/api/search-config",{search:{provider:""}});
           await api("/api/models",{models:rows.map((r)=>{const o={id:r.id,name:r.name,base:r.base,model:r.model,ctx:r.ctx,vision:!!r.vision,extra:r.extra||{}};if(r.api_key)o.api_key=r.api_key;return o;})});
           d.close();S.picks=null;await loadModels();say("model list saved");}
         catch(e){alert("Could not save: "+e.message);}}}),
-      h("button",{class:"btn",type:"button",text:"Close",onclick:()=>d.close()})));
+      h("button",{class:"btn",type:"button",text:"Close",onclick:()=>d.close()})),
+    DEMO?h("p",{style:"margin:10px 0 0",text:"This is the demo, so nothing here can be saved. Stop it and start the program without --demo to set your own models and search source."}):null));
   paint();d.showModal();
 }
 

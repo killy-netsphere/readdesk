@@ -554,7 +554,11 @@ def main():
     ap.add_argument("--demo", action="store_true", help="two pretend models, no model server needed")
     ap.add_argument("--no-browser", action="store_true")
     a = ap.parse_args()
-    srv = make(a.port, a.config, a.demo)
+    try:
+        srv = make(a.port, a.config, a.demo)
+    except OSError:
+        sys.exit(f"Port {a.port} is already in use: another Read Desk may be running (close it, or its terminal), "
+                 f"or start this one on another port:  python server.py --port {a.port + 1}")
     url = f"http://127.0.0.1:{srv.server_address[1]}/"
     print(f"READ DESK is at {url}   (Ctrl+C stops it)" + ("   [demo: pretend models]" if a.demo else ""))
     if not a.no_browser:
