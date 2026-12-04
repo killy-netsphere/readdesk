@@ -117,10 +117,10 @@ async function api(path,body){
   let j=null;try{j=await r.json();}catch(e){}
   if(!r.ok)throw new Error(j&&j.error?String(j.error):"HTTP "+r.status);return j;}
 const KEY="readdesk:v1",ITEMS=40,NODES=200,DOC=120000,LONG=900;
-let S={items:[],nodes:[],sel:null,focus:null,picks:null,ask:"",rask:"",seq:0};
+let S={items:[],nodes:[],sel:null,focus:null,picks:null,ask:"",rask:"",seq:0,web:false};
 try{const v=JSON.parse(localStorage.getItem(KEY)||"null");if(v&&Array.isArray(v.items))S=Object.assign(S,v);}catch(e){}
 S.nodes=S.nodes.filter((n)=>n&&n.id).map((n)=>n.state==="run"?Object.assign(n,{state:"err",err:"stopped: the page was reloaded while it ran"}):n);
-let M=[],busy=false,note="",noteBad=false;const AB=new Map(),PICS=new Map(),OPEN=new Set();
+let M=[],SEARCH={provider:""},busy=false,note="",noteBad=false;const AB=new Map(),PICS=new Map(),OPEN=new Set();
 function save(){try{localStorage.setItem(KEY,JSON.stringify(Object.assign({},S,{nodes:S.nodes.slice(-NODES)})));return true;}catch(e){return false;}}
 function say(t,bad){note=t;noteBad=!!bad;draw();}
 const itemOf=(id)=>S.items.find((p)=>p.id===id)||null,nodeOf=(id)=>S.nodes.find((n)=>n.id===id)||null;
@@ -136,6 +136,7 @@ const photosOf=(p)=>(p&&Array.isArray(p.media)?p.media:[]).filter((m)=>m.type===
 const videosOf=(p)=>(p&&Array.isArray(p.media)?p.media:[]).filter((m)=>m.type==="video").length;
 const photos=(p)=>photosOf(p).concat(photosOf(p.quote)),videos=(p)=>videosOf(p)+videosOf(p.quote);
 const px=(u)=>"/api/image?u="+encodeURIComponent(u)+"&t="+encodeURIComponent(TOKEN);
+function pjson(t){t=String(t||"").replace(/`{3}(?:json)?/gi,"");const i=t.indexOf("{"),j=t.lastIndexOf("}");if(i<0||j<=i)return null;try{const v=JSON.parse(t.slice(i,j+1));return v&&typeof v==="object"?v:null;}catch(e){return null;}}
 const visible=(t)=>{t=String(t||"");const c=t.lastIndexOf("</think>");return c>=0?t.slice(c+8).replace(/^\s+/,""):/^\s*<think>/.test(t)?"":t;};
 
 /* ---- adding things ---- */
@@ -231,6 +232,13 @@ const reviewAsk=(who,depth,t,p)=>"Above are the "+noun(p)+" and what another ana
   "4. Last line, exactly one of: AGREE, PARTLY AGREE, DISAGREE, then one sentence of reason.\n"+
   "Judge the text, not its length or its confidence. Do not repeat it back.");
 
+/* LOOK THINGS UP: the model names searches; the local program runs them and reads the pages (three searches and four
+   pages an answer at most, counted there). The model never supplies an address and never fetches anything. */
+const WASK="STOP: do not do the task yet. This message is only the step BEFORE it, and your reply to it is shown to nobody.\n"+
+  "The desk can look things up on the public web for you before you answer. Name up to 3 searches that would settle what the material above cannot: a figure to verify, who someone is, whether something was really released, what an independent source says. "+
+  "Write each the way a search engine wants it: a few plain words, no question, no quotation marks unless a name needs them. Do not search for what the material already tells you.\n"+
+  "Return ONLY JSON: {\"queries\":[\"...\",\"...\"]}. If nothing needs looking up, return {\"queries\":[]}.";
+const srcNote=(c)=>Array.isArray(c.srcs)&&c.srcs.length?"\n(The web pages "+c.name+" was given: "+c.srcs.map((s)=>"["+s.id+"] "+s.title+" "+s.url+(s.read?"":" (snippet only)")).join("; ")+". You have NOT read them.)":"";
 /* ---- one answer ---- */
 async function run(n){
   const p=itemOf(n.item),m=M.find((x)=>x.id===n.model);
@@ -239,12 +247,31 @@ async function run(n){
   const ab=new AbortController();AB.set(n.id,ab);
   try{
     const im=m.vision?await pics(p):[],ch=chain(n),parent=ch[ch.length-1]||null,lim=Math.max(6000,Math.floor((m.ctx||32768)*3*.6));
-    const per=Math.max(1500,Math.floor(((m.ctx||32768)*3-Math.min(p.text.length,lim)-9000)/Math.max(1,ch.length)));
-    const ask=(np)=>block(p,np,lim)+"\n\n"+(parent?ch.map((c,i)=>(c.ask?"(The operator had asked "+c.name+": "+c.ask+")\n":"")+"<answer by=\""+c.name+"\""+(i?" reviewing=\""+ch[i-1].name+"\"":"")+">\n"+String(c.c).slice(0,per)+"\n</answer>").join("\n\n")+"\n\n"+reviewAsk(parent.name,ch.length,n.ask,p):analyseAsk(n.ask,p));
+    const per=Math.max(1500,Math.floor(((m.ctx||32768)*3-Math.min(p.text.length,lim)-9000-(n.web?24000:0))/Math.max(1,ch.length)));
+    let web="";
+    const ask=(np)=>block(p,np,lim)+"\n\n"+(parent?ch.map((c,i)=>(c.ask?"(The operator had asked "+c.name+": "+c.ask+")\n":"")+"<answer by=\""+c.name+"\""+(i?" reviewing=\""+ch[i-1].name+"\"":"")+">\n"+String(c.c).slice(0,per)+"\n</answer>"+srcNote(c)).join("\n\n")+"\n\n"+reviewAsk(parent.name,ch.length,n.ask,p):analyseAsk(n.ask,p))+web;
     const sys="You are \""+m.name+"\", one analyst on a desk that reads posts, web pages and documents for its operator. You work alone on this: you have not seen any other analyst's answer"+(parent?" except the one you are given":"")+". Be direct and specific. Write your answer only, with no name in front of it.";
     const msgs=(np)=>[{role:"system",content:sys},{role:"user",content:np?[{type:"text",text:ask(np)}].concat(im.slice(0,np).map((d)=>({type:"image_url",image_url:{url:d}}))):ask(0)}];
     const call=async(np)=>{const r=await fetch("/api/chat",{method:"POST",signal:ab.signal,headers:{"X-Desk-Token":TOKEN,"Content-Type":"application/json"},body:JSON.stringify({model:m.id,messages:msgs(np),max_tokens:6000,temperature:.3})});
       const j=await r.json().catch(()=>null);if(!r.ok)throw new Error(j&&j.error||"HTTP "+r.status);return j;};
+    const post=async(path,body)=>{const r=await fetch(path,{method:"POST",signal:ab.signal,headers:{"X-Desk-Token":TOKEN,"Content-Type":"application/json"},body:JSON.stringify(body)});
+      const j=await r.json().catch(()=>null);if(!r.ok)throw new Error(j&&j.error||"HTTP "+r.status);return j;};
+    if(n.web){
+      n.step="naming what to look up";
+      const rq=await post("/api/chat",{model:m.id,messages:[{role:"system",content:sys},{role:"user",content:ask(0)+"\n\n"+WASK}],max_tokens:1500,temperature:.2});
+      const j=pjson(visible(rq.c))||{},qs=(Array.isArray(j.queries)?j.queries:[]).filter((q)=>typeof q==="string"&&q.trim()).slice(0,3);
+      n.queries=qs;n.srcs=[];
+      if(qs.length){
+        n.step="searching and reading";
+        const L=await post("/api/lookup",{queries:qs,skip:p.kind==="link"?[p.url]:[]});
+        n.queries=L.queries;n.srcs=L.sources.map((s)=>({id:s.id,title:s.title,url:s.url,read:s.read}));if(L.notes&&L.notes.length)n.note=L.notes[0];
+        web="\n\nWHAT THE DESK FOUND ON THE WEB for the searches you named ("+L.queries.map((q)=>"\""+q+"\"").join(", ")+"). "+DATA+
+          (L.sources.length?" Put a page's label in square brackets after a fact you take from it, for example [W1]. A page proves only what it says: say which page backs which point.\n"+
+            L.sources.map((s)=>"<web label=\""+s.id+"\" title=\""+s.title.replace(/"/g,"'")+"\" url=\""+s.url+"\""+(s.read?"":" read=\"the page could not be read: this is only the search snippet\"")+">\n"+(s.text||s.snippet||"(nothing)")+"\n</web>").join("\n")
+            :"\n(The searches found nothing that could be read. Say so where it matters; do not fill the gap.)");
+      }else web="\n\n(You named no search, so nothing was looked up.)";
+      n.step="writing";
+    }
     let r;n.pics=im.length;
     try{r=await call(im.length);}
     catch(e){if(!im.length||ab.signal.aborted)throw e;n.pics=0;n.note="the model refused the pictures: answered from the text";r=await call(0);}
@@ -258,7 +285,7 @@ async function run(n){
 function start(p,parent,task){
   const who=picked().filter((m)=>!parent||m.id!==parent.model);if(!p||!who.length)return;
   const ask=String(task||"").trim().slice(0,2000);
-  for(const m of who){const n={id:"n"+(++S.seq),item:p.id,parent:parent?parent.id:null,model:m.id,name:m.name,served:"",c:"",err:"",state:"run",t:Date.now(),secs:0,tok:null,pics:0,ask};S.nodes.push(n);run(n);}
+  for(const m of who){const n={id:"n"+(++S.seq),item:p.id,parent:parent?parent.id:null,model:m.id,name:m.name,served:"",c:"",err:"",state:"run",t:Date.now(),secs:0,tok:null,pics:0,ask,web:!!(S.web&&SEARCH.provider),queries:[],srcs:[],step:""};S.nodes.push(n);run(n);}
   save();draw();
 }
 function dropNode(n){const ids=new Set([n.id]);let more=true;while(more){more=false;for(const x of S.nodes)if(x.parent&&ids.has(x.parent)&&!ids.has(x.id)){ids.add(x.id);more=true;}}
@@ -277,7 +304,7 @@ function md(t){
     out.push(hd?h("p",null,h("b",{text:hd[1]})):h("p",null,inline(line)));}
   return out;
 }
-const stat=(n)=>n.state==="run"?"working… "+Math.round((Date.now()-n.t)/1000)+" s":(n.err?n.err+" · ":"")+(n.secs?n.secs+" s":"")+(n.tok?" · "+n.tok+" tokens":"")+(n.pics?" · saw "+n.pics+" picture"+(n.pics>1?"s":""):"");
+const stat=(n)=>n.state==="run"?"working… "+Math.round((Date.now()-n.t)/1000)+" s"+(n.step?" · "+n.step:""):(n.web?"looked up "+((n.srcs||[]).length)+" page"+((n.srcs||[]).length===1?"":"s")+" · ":"")+(n.err?n.err+" · ":"")+(n.secs?n.secs+" s":"")+(n.tok?" · "+n.tok+" tokens":"")+(n.pics?" · saw "+n.pics+" picture"+(n.pics>1?"s":""):"");
 const taAsk=h("textarea",{id:"ask",maxlength:"2000",oninput:()=>{S.ask=taAsk.value;save();}});
 const taRask=h("textarea",{id:"rask",maxlength:"2000",placeholder:"What should the others do with this answer? Type it here, in your own words.\nLeave it empty for the standard review: right, wrong or unsupported, missed, then AGREE / PARTLY AGREE / DISAGREE.",oninput:()=>{S.rask=taRask.value;save();}});
 taAsk.value=S.ask;taRask.value=S.rask;
@@ -289,6 +316,8 @@ function nodeEl(n,where){
     h("header",null,h("b",{text:n.name}),h("span",{class:"kind",text:n.parent?"REVIEW":"ANALYSIS"}),h("span",{class:"stat"+(n.err&&!rung?" bad":""),"data-n":n.id,text:stat(n)})),
     n.ask?h("div",{class:"asked"},h("b",{text:"YOU ASKED  "}),n.ask):null,
     body,
+    n.web&&!rung&&(open||!long)?h("div",{class:"asked",style:"border-top:1px solid var(--line);border-bottom:0"},h("b",{text:"LOOKED UP  "}),(n.queries||[]).length?(n.queries||[]).map((q)=>"\u201c"+q+"\u201d").join(" · "):"the model named no search",
+      (n.srcs||[]).map((x)=>h("div",null,"["+x.id+"] ",/^https?:\/\//.test(x.url)?h("a",{href:x.url,target:"_blank",rel:"noopener noreferrer",text:x.title||x.url}):x.title,x.read?null:"  (could not be read: snippet only)"))):null,
     h("footer",null,
       rung?h("button",{class:"btn sm",type:"button",text:"Stop",onclick:()=>{const ab=AB.get(n.id);if(ab)ab.abort();}}):null,
       long?h("button",{class:"btn sm",type:"button",text:open?"Show less":"Show all",onclick:()=>{open?OPEN.delete(n.id):OPEN.add(n.id);draw();}}):null,
@@ -325,7 +354,9 @@ function drawMid(){
     h("div",{class:"who"},l.length?l.map((m)=>h("button",{class:"chip"+(ids.has(m.id)?" on":"")+(m.up?"":" down"),type:"button","aria-pressed":ids.has(m.id)?"true":"false",title:m.up?(m.serving||"")+(m.vision?" · sees pictures":""):"not answering: "+(m.why||""),
         onclick:()=>{if(!m.up)return;const cur=Array.isArray(S.picks)?S.picks:live().map((x)=>x.id);S.picks=cur.includes(m.id)?cur.filter((i)=>i!==m.id):cur.concat([m.id]);save();draw();}},(ids.has(m.id)?"☑ ":"☐ ")+m.name,m.vision?h("small",{text:"sees"}):null))
       :h("span",{class:"empty",style:"padding:0",text:"No models yet."}),
-      h("button",{class:"btn go",type:"button",style:"margin-left:auto",disabled:!pk.length,text:pk.length?"Analyse with "+pk.length:"Tick a model",onclick:()=>start(p,null,taAsk.value)})),
+      SEARCH.provider?h("button",{class:"chip"+(S.web?" on":""),type:"button",style:"margin-left:auto",title:"On: before it answers, each model names up to 3 web searches; the desk runs them and gives it up to 4 of the pages found. Slower. Applies to analyses and reviews you start from now on.",
+        onclick:()=>{S.web=!S.web;save();draw();}},(S.web?"☑ ":"☐ ")+"Look things up"):null,
+      h("button",{class:"btn go",type:"button",style:SEARCH.provider?"":"margin-left:auto",disabled:!pk.length,text:pk.length?"Analyse with "+pk.length:"Tick a model",onclick:()=>start(p,null,taAsk.value)})),
     roots.length?[h("h2",{text:roots.length+" ANALYS"+(roots.length===1?"IS":"ES")}),roots.map((n)=>nodeEl(n,"list"))]:h("div",{class:"empty",style:"padding:10px 0",text:"No answers yet. Each model you tick works alone; a finished answer has a button to have the others review it."})]
     .flat(4).filter(Boolean));
 }
@@ -355,11 +386,13 @@ function draw(){
 /* ---- the model list ---- */
 let modelSig="";
 async function loadModels(){
-  try{const j=await api("/api/models");M=j.models||[];}catch(e){M=[];}
-  const sig=JSON.stringify(M.map((m)=>[m.id,m.up,m.name,m.vision,m.serving]));if(sig!==modelSig){modelSig=sig;draw();}
+  try{const j=await api("/api/models");M=j.models||[];SEARCH=j.search||{provider:""};}catch(e){M=[];}
+  const sig=JSON.stringify([M.map((m)=>[m.id,m.up,m.name,m.vision,m.serving]),SEARCH.provider]);if(sig!==modelSig){modelSig=sig;draw();}
 }
 function modelsDialog(){
   const d=$("#dlg");let rows=M.map((m)=>Object.assign({},m,{api_key:""}));
+  const sr={provider:SEARCH.provider==="demo"?"":SEARCH.provider||"",url:SEARCH.url||"",api_key:"",msg:"",bad:false};
+  const searchBody=()=>{const o={provider:sr.provider,url:sr.url};if(sr.api_key)o.api_key=sr.api_key;return o;};
   const paint=()=>d.replaceChildren(
     h("h3",{text:"Your models"}),
     h("p",{text:"Any server that speaks the OpenAI chat API: llama.cpp, vLLM, SGLang, Ollama, LM Studio and the like. Give the address without /v1. The list, and any key you type, is kept in config.json beside the program and never sent anywhere but that server."}),
@@ -373,9 +406,22 @@ function modelsDialog(){
       h("label",{title:"Tick if this model takes pictures"},h("input",{type:"checkbox",checked:!!r.vision,onchange:(e)=>{r.vision=e.target.checked;}})),
       h("button",{class:"btn sm",type:"button",text:"Remove",onclick:()=>{rows.splice(i,1);paint();}}),
       r.id&&M.find((m)=>m.id===r.id)?h("div",{class:"st "+(r.up?"up":"dn"),text:r.up?"answering · serving "+r.serving+(r.why?" · "+r.why:""):"not answering: "+(r.why||"")}):null)),
-    h("div",{class:"row"},h("button",{class:"btn",type:"button",text:"Add a model",onclick:()=>{rows.push({name:"",base:"",model:"",api_key:"",ctx:32768,vision:false});paint();}}),
+    h("div",{class:"row"},h("button",{class:"btn",type:"button",text:"Add a model",onclick:()=>{rows.push({name:"",base:"",model:"",api_key:"",ctx:32768,vision:false});paint();}})),
+    h("h3",{style:"margin-top:18px",text:"Web search (optional)"}),
+    h("p",{text:"With a search source set, a \u201cLook things up\u201d switch appears: a model may name up to 3 searches before it answers, and the desk reads up to 4 of the pages found. Without one, models work only from what you give them."}),
+    h("div",{class:"row",style:"margin-top:0"},
+      h("select",{class:"btn",onchange:(e)=>{sr.provider=e.target.value;sr.msg="";paint();}},[["","none"],["searxng","SearXNG (your own)"],["brave","Brave Search API"],["tavily","Tavily API"]].map(([v,t])=>h("option",{value:v,text:t,selected:sr.provider===v}))),
+      sr.provider==="searxng"?h("input",{type:"text",style:"flex:1",value:sr.url,placeholder:"http://127.0.0.1:8888  (its JSON output must be enabled)",oninput:(e)=>{sr.url=e.target.value;}}):null,
+      sr.provider==="brave"||sr.provider==="tavily"?h("input",{type:"password",style:"flex:1",autocomplete:"off",value:"",placeholder:SEARCH.has_key&&SEARCH.provider===sr.provider?"key kept (type to replace)":"API key",oninput:(e)=>{sr.api_key=e.target.value;}}):null,
+      sr.provider?h("button",{class:"btn",type:"button",disabled:DEMO,text:"Save and test",onclick:async()=>{
+        try{await api("/api/search-config",{search:searchBody()});const j=await api("/api/search-test",{query:"open source language model"});await loadModels();sr.api_key="";
+          sr.msg=j.results.length?"working: "+j.results.length+" results, first: "+j.results[0].title:"saved, but the test search returned nothing";sr.bad=!j.results.length;}
+        catch(e){sr.msg=e.message;sr.bad=true;}paint();}}):null,
+      sr.msg?h("span",{style:"flex-basis:100%;color:var(--"+(sr.bad?"bad":"ok")+")",text:sr.msg}):null),
+    h("div",{class:"row"},
       h("button",{class:"btn go",type:"button",style:"margin-left:auto",disabled:DEMO,text:DEMO?"The demo's list is fixed":"Save",onclick:async()=>{
-        try{await api("/api/models",{models:rows.map((r)=>{const o={id:r.id,name:r.name,base:r.base,model:r.model,ctx:r.ctx,vision:!!r.vision,extra:r.extra||{}};if(r.api_key)o.api_key=r.api_key;return o;})});
+        try{if(!sr.provider&&SEARCH.provider)await api("/api/search-config",{search:{provider:""}});
+          await api("/api/models",{models:rows.map((r)=>{const o={id:r.id,name:r.name,base:r.base,model:r.model,ctx:r.ctx,vision:!!r.vision,extra:r.extra||{}};if(r.api_key)o.api_key=r.api_key;return o;})});
           d.close();S.picks=null;await loadModels();say("model list saved");}
         catch(e){alert("Could not save: "+e.message);}}}),
       h("button",{class:"btn",type:"button",text:"Close",onclick:()=>d.close()})));

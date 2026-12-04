@@ -23,6 +23,25 @@ It opens `http://127.0.0.1:8787/`. Press **Models** and add each model server by
   standard analysis. A model marked as seeing gets the pictures.
 - **Review.** A finished answer can be handed to the other ticked models; a review can be reviewed in turn.
 
+## Letting models look things up (optional)
+
+Press **Models**, and under *Web search* choose a source:
+
+| Source | What you give it |
+|---|---|
+| SearXNG | the address of your own instance; its JSON output must be enabled (`search.formats` in its `settings.yml`) |
+| Brave Search API | an API key |
+| Tavily API | an API key |
+
+**Save and test** runs one search and shows the first result. A **Look things up** switch then appears beside the
+models. With it on, before a model answers it names up to 3 searches; the program runs them, reads up to 4 of the
+pages found (6,000 characters of each) and gives them to the model as labelled sources, which the answer lists.
+
+- A model only names search words. It never supplies an address and never fetches anything.
+- The limits (3 searches, 4 pages an answer) are counted by the program, not by the page.
+- Each answer with the switch on costs up to 3 searches at your provider. An analysis by four models is up to 12.
+- Your search words go to the source you chose, and the pages found are fetched from this machine.
+
 ## Models that think
 
 A model that thinks before it answers can spend its whole allowance (6,000 tokens an answer) thinking; the page then
@@ -33,7 +52,7 @@ says so. To lower a model's thinking effort, add what its server takes to that m
 
 ## What it does not do yet
 
-- Search X, or look things up on the web for a model.
+- Search X.
 - Read PDF or Office files, or show a video to a model.
 - Stream answers: an answer appears when it is finished.
 
@@ -41,11 +60,11 @@ says so. To lower a model's thinking effort, add what its server takes to that m
 
 | What | Where |
 |---|---|
-| Your model list, including any API key you typed | `config.json` beside `server.py`, in plain text |
+| Your model list and search source, including any API key you typed | `config.json` beside `server.py`, in plain text |
 | Items and answers | this browser's local storage |
 
 Nothing else is stored, and nothing is sent anywhere except: the page you asked to read, the post reader above, the
-picture host `pbs.twimg.com`, and your own model servers.
+picture host `pbs.twimg.com`, your own model servers, and, if you set one, your search source and the pages it finds.
 
 ## The limits it sets itself
 
@@ -61,10 +80,12 @@ picture host `pbs.twimg.com`, and your own model servers.
 
     python -m unittest test_server -v
 
-Nine tests, no internet needed. The page itself is not covered by tests: it was checked by hand in Chromium.
+Fourteen tests, no internet needed. The page itself is not covered by tests: it was checked by hand in Chromium.
 
 Tried against real servers on 2026-12-03: SGLang, vLLM, a llama.cpp-based server and Ollama, each shown a picture.
-Run on Python 3.9.13, 3.12 and 3.13. Not tried: LM Studio, hosted APIs, Firefox, Safari.
+Run on Python 3.9.13, 3.12 and 3.13. Looking things up was run for real through SearXNG; the Brave and Tavily paths
+follow their API documentation and are tested against a pretend service only, not with a real key.
+Not tried: LM Studio, hosted APIs, Firefox, Safari.
 
 ## Licence
 

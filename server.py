@@ -10,6 +10,9 @@ One process on 127.0.0.1. It serves one page and does the three things a browser
   * read a public web page, or one post on X by its link, for you. Every such read goes through publicfetch,
     which refuses any address that is not public, at connect time, on every redirect.
   * fetch a post's picture (one host, pbs.twimg.com, and only real picture bytes).
+  * search the web for a model that asked to look something up, IF you set a search source on the Models screen:
+    your own SearXNG, or a Brave or Tavily API key. A model only ever names search words. This program runs at
+    most LOOK_QUERIES searches and reads at most LOOK_PAGES pages for one answer, whatever the page asks for.
 
 WHO MAY CALL IT. Only the page it served: every /api call must carry the token minted at start-up and written
 into that page, and must name this server in its Host header. So another web page open in your browser cannot
@@ -42,6 +45,10 @@ sys.path.insert(0, HERE)
 import publicfetch  # noqa: E402
 
 FX = "https://api.fxtwitter.com/status/"        # a free third-party reader of single posts; tests point this elsewhere
+BRAVE = "https://api.search.brave.com/res/v1/web/search"
+TAVILY = "https://api.tavily.com/search"
+PROVIDERS = ("searxng", "brave", "tavily")
+LOOK_QUERIES, LOOK_PAGES, LOOK_PER_QUERY, LOOK_CHARS = 3, 4, 2, 6000
 UA = "Mozilla/5.0 (X11; Linux x86_64) readdesk/0.1"
 PAGE_BYTES, PAGE_CHARS, BODY_BYTES = 3 << 20, 120_000, 48 << 20
 TOKEN = secrets.token_urlsafe(24)
@@ -53,14 +60,38 @@ DEMO = [{"id": "demo-a", "name": "Demo A", "base": "demo", "vision": True, "ctx"
 class Config:
     def __init__(self, path, demo=False):
         self.path, self.demo, self.lock = path, demo, threading.Lock()
+        self.search = {"provider": "demo", "url": "", "api_key": ""} if demo else {"provider": "", "url": "", "api_key": ""}
         self.models = [dict(m) for m in DEMO] if demo else self._load()
 
     def _load(self):
         try:
             with open(self.path, encoding="utf-8") as f:
-                return [m for m in (clean_model(x, {}) for x in json.load(f).get("models", [])) if m]
+                j = json.load(f)
+            self.search = clean_search(j.get("search"), {})
+            return [m for m in (clean_model(x, {}) for x in j.get("models", [])) if m]
         except (OSError, ValueError, AttributeError):
             return []
+
+    def _save(self):
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"models": self.models, "search": self.search}, f, indent=1)
+        os.replace(tmp, self.path)
+
+    def public_search(self):
+        with self.lock:
+            return {"provider": self.search["provider"], "url": self.search["url"], "has_key": bool(self.search["api_key"])}
+
+    def get_search(self):
+        with self.lock:
+            return dict(self.search)
+
+    def set_search(self, row):
+        if self.demo:
+            raise ValueError("this is the demo: start without --demo to set your own search source")
+        with self.lock:
+            self.search = clean_search(row, self.search)
+            self._save()
 
     def get(self, mid):
         with self.lock:
@@ -83,10 +114,7 @@ class Config:
                     seen.add(m["id"])
                     new.append(m)
             self.models = new
-            tmp = self.path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({"models": new}, f, indent=1)
-            os.replace(tmp, self.path)
+            self._save()
 
 
 def clean_model(r, old):
@@ -109,6 +137,24 @@ def clean_model(r, old):
     extra = r.get("extra") if isinstance(r.get("extra"), dict) else {}
     return {"id": mid, "name": name, "base": base, "model": str(r.get("model") or "").strip()[:200], "api_key": key,
             "vision": bool(r.get("vision")), "ctx": ctx, "extra": extra}
+
+
+def clean_search(r, old):
+    """The search source, checked. No api_key in the row keeps the old one, if the provider is the same."""
+    r = r if isinstance(r, dict) else {}
+    prov = str(r.get("provider") or "").lower()
+    if prov not in PROVIDERS:
+        return {"provider": "", "url": "", "api_key": ""}
+    url = re.sub(r"/search/?$", "", str(r.get("url") or "").strip().rstrip("/")) if prov == "searxng" else ""
+    if prov == "searxng":
+        u = urllib.parse.urlsplit(url)
+        if u.scheme not in ("http", "https") or not u.hostname:
+            raise ValueError("a SearXNG source needs its address, for example http://127.0.0.1:8888")
+    key = r.get("api_key")
+    key = str(key).strip()[:400] if isinstance(key, str) and key.strip() else (old.get("api_key", "") if old.get("provider") == prov else "")
+    if prov in ("brave", "tavily") and not key:
+        raise ValueError(f"a {prov.capitalize()} source needs its API key")
+    return {"provider": prov, "url": url, "api_key": key if prov != "searxng" else ""}
 
 
 # ---------------------------------------------------------------- talking to a model server
@@ -153,6 +199,8 @@ def demo_reply(m, messages):
     text = last if isinstance(last, str) else " ".join(p.get("text", "") for p in last)
     pics = 0 if isinstance(last, str) else sum(p.get("type") == "image_url" for p in last)
     time.sleep(1.2)
+    if "Return ONLY JSON" in text:
+        return '{"queries":["a pretend search", "a second pretend search"]}'
     if "wrote about" in text:
         return ("1. **RIGHT:** the reading of the main claim is fair.\n2. **WRONG OR UNSUPPORTED:** the figure is taken on trust.\n"
                 f"3. **MISSED:** who benefits from the claim.\n\nPARTLY AGREE: sound on the claim, thin on the evidence. (a pretend answer from {m['name']})")
@@ -299,6 +347,88 @@ def read_link(url):
     return read_x(m.group(1)) if m else read_page(url)
 
 
+# ---------------------------------------------------------------- searching the web, for a model that asked
+def _api_json(req, what):
+    try:
+        with publicfetch.open_public(req, timeout=25) as r:
+            return json.loads(r.read(4 << 20).decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        raise ValueError({401: f"{what} refused the API key", 403: f"{what} refused the API key", 422: f"{what} refused the API key or the request",
+                          429: f"{what} says the rate or quota limit is reached", 432: f"{what} says the plan limit is reached",
+                          433: f"{what} says the pay-as-you-go limit is reached"}.get(e.code, f"{what} answered HTTP {e.code}")) from None
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise ValueError(f"could not reach {what}: {why(e)[:120]}") from None
+
+
+def web_search(s, query, k=5):
+    """Rows of title, url, snippet from the configured source. ValueError says why there are none."""
+    query = " ".join(str(query or "").split())[:300]
+    prov = s.get("provider")
+    if not query:
+        return []
+    if prov == "demo":
+        return [{"title": f"A pretend result for {query}", "url": "https://example.org/pretend", "snippet": "The demo does not search the web."}]
+    if prov == "brave":
+        req = urllib.request.Request(BRAVE + "?" + urllib.parse.urlencode({"q": query, "count": k, "text_decorations": "false"}),
+                                     headers={"X-Subscription-Token": s["api_key"], "Accept": "application/json", "User-Agent": UA})
+        rows = [(r.get("title"), r.get("url"), r.get("description")) for r in ((_api_json(req, "Brave").get("web") or {}).get("results") or [])]
+    elif prov == "tavily":
+        req = urllib.request.Request(TAVILY, data=json.dumps({"query": query, "max_results": k, "search_depth": "basic"}).encode(),
+                                     headers={"Authorization": "Bearer " + s["api_key"], "Content-Type": "application/json", "User-Agent": UA})
+        rows = [(r.get("title"), r.get("url"), r.get("content")) for r in (_api_json(req, "Tavily").get("results") or [])]
+    elif prov == "searxng":
+        req = urllib.request.Request(s["url"] + "/search?" + urllib.parse.urlencode({"q": query, "format": "json"}), headers={"User-Agent": UA})
+        try:                                                                   # your own SearXNG, at your address: no public-only rule
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=25) as r:
+                j = json.loads(r.read(4 << 20).decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            raise ValueError(f"SearXNG answered HTTP {e.code}" + (" (its JSON output must be enabled: search.formats in settings.yml)" if e.code == 403 else "")) from None
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            raise ValueError("could not reach SearXNG: " + why(e)[:120]) from None
+        rows = [(r.get("title"), r.get("url"), r.get("content")) for r in (j.get("results") or [])]
+    else:
+        raise ValueError("no search source is set: add one on the Models screen")
+    out = []
+    for t, u, c in rows:
+        if isinstance(u, str) and re.match(r"https?://", u, re.I):
+            out.append({"title": " ".join(html.unescape(re.sub(r"<[^>]+>", "", str(t or u))).split())[:160],
+                        "url": u, "snippet": " ".join(html.unescape(re.sub(r"<[^>]+>", "", str(c or ""))).split())[:300]})
+    return out[:k]
+
+
+def lookup(s, queries, skip=()):
+    """What one answer may look up: at most LOOK_QUERIES searches, LOOK_PAGES pages, LOOK_PER_QUERY pages a search.
+    The caps are here, not in the page. Links to X are left out (a post is read by its link, not as a page)."""
+    qs = []
+    for q in queries if isinstance(queries, list) else []:
+        q = " ".join(str(q).split())[:120] if isinstance(q, str) else ""
+        if q and q not in qs:
+            qs.append(q)
+    qs, found, seen, notes = qs[:LOOK_QUERIES], [], {str(u) for u in skip}, []
+    for q in qs:
+        try:
+            rows = web_search(s, q)
+        except ValueError as e:
+            notes.append(str(e))
+            break                                                              # a refused key or a dead source will not recover on the next query
+        took = 0
+        for r in rows:
+            if len(found) >= LOOK_PAGES or took >= LOOK_PER_QUERY:
+                break
+            if r["url"] in seen or re.match(r"https?://(www\.)?(x|twitter)\.com/", r["url"], re.I):
+                continue
+            seen.add(r["url"])
+            took += 1
+            text = ""
+            if s.get("provider") != "demo":
+                try:
+                    text = read_page(r["url"])["text"][:LOOK_CHARS]
+                except ValueError:
+                    text = ""
+            found.append({"id": "W" + str(len(found) + 1), "title": r["title"], "url": r["url"], "q": q, "snippet": r["snippet"], "text": text, "read": bool(text)})
+    return {"queries": qs, "sources": found, "notes": notes}
+
+
 # ---------------------------------------------------------------- the server
 class Handler(BaseHTTPRequestHandler):
     server_version = "readdesk/0.1"
@@ -360,7 +490,7 @@ class Handler(BaseHTTPRequestHandler):
             ts = [threading.Thread(target=one, args=(i, m)) for i, m in enumerate(ms)]
             [t.start() for t in ts]
             [t.join() for t in ts]
-            return self.send(200, {"models": rows, "demo": self.server.cfg.demo})
+            return self.send(200, {"models": rows, "demo": self.server.cfg.demo, "search": self.server.cfg.public_search()})
         if u.path == "/api/image":
             try:
                 kind, data = publicfetch.read_image((q.get("u") or [""])[0])
@@ -385,6 +515,16 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/models":
                 self.server.cfg.replace(body.get("models"))
                 return self.send(200, {"ok": True})
+            if u.path == "/api/search-config":
+                self.server.cfg.set_search(body.get("search"))
+                return self.send(200, {"ok": True})
+            if u.path == "/api/search-test":                                   # one real search with what is saved
+                return self.send(200, {"results": web_search(self.server.cfg.get_search(), body.get("query") or "weather", 3)})
+            if u.path == "/api/lookup":
+                s = self.server.cfg.get_search()
+                if not s["provider"]:
+                    raise ValueError("no search source is set: add one on the Models screen")
+                return self.send(200, lookup(s, body.get("queries"), body.get("skip") if isinstance(body.get("skip"), list) else ()))
             if u.path == "/api/chat":
                 m = self.server.cfg.get(str(body.get("model") or ""))
                 if not m:

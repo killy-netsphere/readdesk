@@ -56,7 +56,18 @@ class Upstream(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/v1/models":
             return self._send(200, {"data": [{"id": "model-one"}, {"id": "model-two"}]})
-        if self.path == "/page":
+        base = "http://127.0.0.1:%d" % self.server.server_address[1]
+        if self.path.startswith("/brave?"):
+            Upstream.seen.append(("brave", self.path))
+            if self.headers.get("X-Subscription-Token") != "bk":
+                return self._send(422, {"error": {"code": "SUBSCRIPTION_TOKEN_INVALID"}})
+            return self._send(200, {"web": {"results": [{"title": "A <strong>Brave</strong> hit", "url": base + "/page", "description": "about <strong>it</strong> &amp; more"},
+                                                        {"title": "no url"}, {"title": "bad", "url": "javascript:alert(1)"}]}})
+        if self.path.startswith("/search?"):
+            Upstream.seen.append(("searx", self.path))
+            return self._send(200, {"results": [{"title": "On X", "url": "https://x.com/a/status/1", "content": "a post"}, {"title": "The page", "url": base + "/page", "content": "snip"},
+                                                {"title": "Thin", "url": base + "/thin", "content": "thin snip"}, {"title": "Third", "url": base + "/page?3", "content": "third"}]})
+        if self.path.split("?")[0] == "/page":
             b = LONG.encode()
         elif self.path == "/thin":
             b = b"<html><body><p>hi</p></body></html>"
@@ -80,6 +91,11 @@ class Upstream(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/tavily":
+            Upstream.seen.append(("tavily", body))
+            if self.headers.get("Authorization") != "Bearer tk":
+                return self._send(401, {"detail": "Unauthorized"})
+            return self._send(200, {"results": [{"title": "A Tavily hit", "url": "http://127.0.0.1:%d/page" % self.server.server_address[1], "content": "tavily says"}]})
         Upstream.seen.append((self.headers.get("Authorization"), body))
         if body["messages"][-1]["content"] == "think":
             return self._send(200, {"choices": [{"message": {"content": "", "reasoning": "hmm " * 50}, "finish_reason": "length"}], "usage": {"completion_tokens": 300}})
@@ -207,6 +223,74 @@ class Models(Base):
         self.assertEqual(self.call("/api/chat", {"model": "my-model", "messages": []})[0], 400)
 
 
+class Searching(Base):
+    def setUp(self):
+        for name in ("BRAVE", "TAVILY"):
+            self.addCleanup(setattr, S, name, getattr(S, name))
+        self.addCleanup(setattr, pf, "_is_public", pf.is_public_ip)
+        pf._is_public = lambda ip: str(ip) == "127.0.0.1"
+        S.BRAVE, S.TAVILY = self.upurl + "/brave", self.upurl + "/tavily"
+        Upstream.seen.clear()
+
+    def set(self, **row):
+        return self.call("/api/search-config", {"search": row})
+
+    def test_nothing_is_searched_until_a_source_is_set(self):
+        self.set(provider="")
+        self.assertEqual(self.call("/api/models")[1]["search"], {"provider": "", "url": "", "has_key": False})
+        code, j, _ = self.call("/api/lookup", {"queries": ["x"]})
+        self.assertEqual(code, 400)
+        self.assertIn("no search source", j["error"])
+        self.assertEqual(self.set(provider="brave")[0], 400)                    # a key provider without a key
+        self.assertEqual(self.set(provider="searxng", url="ftp://x")[0], 400)
+        self.assertEqual(Upstream.seen, [])
+
+    def test_brave(self):
+        self.assertEqual(self.set(provider="brave", api_key="bk")[0], 200)
+        pub = self.call("/api/models")[1]["search"]
+        self.assertEqual(pub, {"provider": "brave", "url": "", "has_key": True})
+        r = self.call("/api/search-test", {"query": "local  models"})[1]["results"]
+        self.assertEqual(r, [{"title": "A Brave hit", "url": self.upurl + "/page", "snippet": "about it & more"}])     # tags and entities cleaned; rows without a web link dropped
+        self.assertIn("q=local+models", Upstream.seen[0][1])
+        self.assertIn("text_decorations=false", Upstream.seen[0][1])
+        self.set(provider="brave")                                              # saved again without the key: it is kept
+        self.assertEqual(len(self.call("/api/search-test", {"query": "x"})[1]["results"]), 1)
+        self.set(provider="brave", api_key="wrong")
+        self.assertIn("Brave refused the API key", self.call("/api/search-test", {"query": "x"})[1]["error"])
+        with open(self.cfgpath, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["search"]["api_key"], "wrong")       # on disk only, never in an answer to the page
+
+    def test_tavily(self):
+        self.set(provider="tavily", api_key="tk")
+        r = self.call("/api/search-test", {"query": "q"})[1]["results"]
+        self.assertEqual(r[0]["snippet"], "tavily says")
+        self.assertEqual(Upstream.seen[0][1], {"query": "q", "max_results": 3, "search_depth": "basic"})
+        self.set(provider="tavily", api_key="nope")
+        self.assertIn("Tavily refused the API key", self.call("/api/search-test", {"query": "q"})[1]["error"])
+        self.set(provider="searxng", url=self.upurl)                           # another provider does not inherit the key
+        with open(self.cfgpath, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["search"], {"provider": "searxng", "url": self.upurl, "api_key": ""})
+
+    def test_lookup_is_capped_here_and_reads_the_pages(self):
+        self.set(provider="searxng", url=self.upurl + "/search")
+        code, j, _ = self.call("/api/lookup", {"queries": ["one", " one ", "two", "three", "four", 5, ""], "skip": [self.upurl + "/page?3"]})
+        self.assertEqual(code, 200, j)
+        self.assertEqual(j["queries"], ["one", "two", "three"])                 # three at most, duplicates and non-text dropped
+        self.assertEqual(len([x for x in Upstream.seen if x[0] == "searx"]), 3)
+        src = j["sources"]
+        self.assertEqual([(s_["id"], s_["title"], s_["read"], s_["q"]) for s_ in src], [("W1", "The page", True, "one"), ("W2", "Thin", False, "one")])
+        self.assertTrue(src[0]["text"].startswith("Heading"))                   # the page's text; the X link and the skipped page were never read
+        self.assertEqual((src[1]["text"], src[1]["snippet"]), ("", "thin snip"))
+        self.assertLessEqual(len(src), S.LOOK_PAGES)
+
+    def test_a_dead_source_stops_the_lookup_and_says_why(self):
+        self.set(provider="searxng", url="http://127.0.0.1:9")
+        j = self.call("/api/lookup", {"queries": ["a", "b"]})[1]
+        self.assertEqual(j["sources"], [])
+        self.assertEqual(len(j["notes"]), 1)
+        self.assertIn("could not reach SearXNG", j["notes"][0])
+
+
 class Demo(unittest.TestCase):
     def test_demo_answers_without_a_model_server_and_its_list_is_fixed(self):
         cfg = S.Config(os.path.join(tempfile.mkdtemp(prefix="readdesk-test-"), "c.json"), demo=True)
@@ -214,6 +298,11 @@ class Demo(unittest.TestCase):
         self.assertTrue(S.probe(cfg.get("demo-a"))["up"])
         r = S.chat(cfg.get("demo-a"), {"messages": [{"role": "user", "content": [{"type": "text", "text": "Analyse"}, {"type": "image_url", "image_url": {"url": "data:"}}]}]})
         self.assertIn("shown 1 picture", r["c"])
+        self.assertIn("queries", S.chat(cfg.get("demo-b"), {"messages": [{"role": "user", "content": "x Return ONLY JSON y"}]})["c"])
+        look = S.lookup(cfg.get_search(), ["a", "b"])
+        self.assertEqual((len(look["sources"]), look["sources"][0]["read"]), (1, False))   # pretend results, nothing fetched
+        with self.assertRaises(ValueError):
+            cfg.set_search({"provider": "brave", "api_key": "k"})
         with self.assertRaises(ValueError):
             cfg.replace([])
         self.assertFalse(os.path.exists(cfg.path))
