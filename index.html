@@ -81,7 +81,7 @@ dialog{border:1px solid var(--line);border-radius:10px;background:var(--panel);c
 dialog::backdrop{background:rgba(0,0,0,.45)}
 dialog h3{margin:0 0 4px}
 dialog p{color:var(--dim);font-size:13px;margin:4px 0 12px}
-.mrow{display:grid;grid-template-columns:1.1fr 2fr 1.3fr 1.3fr 74px auto auto;gap:6px;align-items:center;margin-bottom:6px}
+.mrow{display:grid;grid-template-columns:1.1fr 2fr 1.2fr 1.2fr 74px 118px auto auto;gap:6px;align-items:center;margin-bottom:6px}
 .mrow .st{grid-column:1/-1;font-size:12px;color:var(--dim);margin:-2px 0 6px}
 .mrow .st.up{color:var(--ok)}.mrow .st.dn{color:var(--bad)}
 .mhead{font:10.5px var(--mono);letter-spacing:.08em;color:var(--mute)}
@@ -278,7 +278,7 @@ async function run(n){
     n.c=visible(r.c).trim();n.tok=r.tok;n.served=r.model||"";
     if(n.c&&r.fin==="length")n.note="cut at the token limit";
     const thinking=r.thought>0||/<think>/.test(String(r.c||""));
-    done(n.c?"":thinking&&r.fin==="length"?"the model spent its whole allowance ("+(r.tok||6000)+" tokens) thinking and wrote no answer: lower its thinking effort (see the README), or use a model that thinks less"
+    done(n.c?"":thinking&&r.fin==="length"?"the model spent its whole allowance ("+(r.tok||6000)+" tokens) thinking and wrote no answer: on the Models screen, set its Thinking to medium or low, then try again"
       :thinking?"the model thought but wrote no answer":"the model sent back an empty reply");
   }catch(e){done(ab.signal.aborted?"stopped":String(e&&e.message||e).slice(0,240));}
 }
@@ -390,23 +390,32 @@ async function loadModels(){
   const sig=JSON.stringify([M.map((m)=>[m.id,m.up,m.name,m.vision,m.serving]),SEARCH.provider]);if(sig!==modelSig){modelSig=sig;draw();}
 }
 function modelsDialog(){
-  const d=$("#dlg");let rows=M.map((m)=>Object.assign({},m,{api_key:""}));
+  /* THINKING: how hard a model that thinks should think. It is sent as chat_template_kwargs, which vLLM, SGLang and
+     llama.cpp pass to the model's template. "as the server sets it" sends nothing: use that for servers that refuse
+     fields they do not know. */
+  const effortOf=(x)=>{const k=x&&x.chat_template_kwargs||{};return k.enable_thinking===false?"off":["low","medium","high"].includes(k.reasoning_effort)?k.reasoning_effort:"";};
+  const withEffort=(x,e)=>{const o=Object.assign({},x||{}),k=Object.assign({},o.chat_template_kwargs||{});delete k.reasoning_effort;delete k.enable_thinking;
+    if(e==="off")k.enable_thinking=false;else if(e)k.reasoning_effort=e;
+    if(Object.keys(k).length)o.chat_template_kwargs=k;else delete o.chat_template_kwargs;return o;};
+  const d=$("#dlg");let rows=M.map((m)=>Object.assign({},m,{api_key:"",effort:effortOf(m.extra)}));
   const sr={provider:SEARCH.provider==="demo"?"":SEARCH.provider||"",url:SEARCH.url||"",api_key:"",msg:"",bad:false};
   const searchBody=()=>{const o={provider:sr.provider,url:sr.url};if(sr.api_key)o.api_key=sr.api_key;return o;};
   const paint=()=>d.replaceChildren(h("div",null,
     h("h3",{text:"Your models"}),
     h("p",{text:"Any server that speaks the OpenAI chat API: llama.cpp, vLLM, SGLang, Ollama, LM Studio and the like. Give the address without /v1. The list, and any key you type, is kept in config.json beside the program and never sent anywhere but that server."}),
-    h("div",{class:"mrow mhead"},h("span",{text:"NAME"}),h("span",{text:"ADDRESS"}),h("span",{text:"MODEL (optional)"}),h("span",{text:"API KEY (optional)"}),h("span",{text:"CONTEXT"}),h("span",{text:"SEES"}),h("span")),
+    h("div",{class:"mrow mhead"},h("span",{text:"NAME"}),h("span",{text:"ADDRESS"}),h("span",{text:"MODEL (optional)"}),h("span",{text:"API KEY (optional)"}),h("span",{text:"CONTEXT"}),h("span",{text:"THINKING"}),h("span",{text:"SEES"}),h("span")),
     rows.map((r,i)=>h("div",{class:"mrow"},
       h("input",{type:"text",value:r.name||"",placeholder:"Qwen 27B",oninput:(e)=>{r.name=e.target.value;}}),
       h("input",{type:"text",value:r.base||"",placeholder:"http://127.0.0.1:8080",oninput:(e)=>{r.base=e.target.value;}}),
       h("input",{type:"text",value:r.model||"",placeholder:r.serving||"the server's first",oninput:(e)=>{r.model=e.target.value;}}),
       h("input",{type:"password",value:"",placeholder:r.has_key?"kept (type to replace)":"none",autocomplete:"off",oninput:(e)=>{r.api_key=e.target.value;}}),
       h("input",{type:"number",value:r.ctx||32768,min:"2048",step:"1024",title:"Context length in tokens: how much of a long page this model is given",oninput:(e)=>{r.ctx=+e.target.value;}}),
+      h("select",{class:"btn sm",title:"For a model that thinks before it answers: how hard. High effort is slower and can use the whole answer allowance on thinking.",onchange:(e)=>{r.effort=e.target.value;}},
+        [["","as the server sets it"],["off","off"],["low","low"],["medium","medium"],["high","high"]].map(([v,t])=>h("option",{value:v,text:t,selected:(r.effort||"")===v}))),
       h("label",{title:"Tick if this model takes pictures"},h("input",{type:"checkbox",checked:!!r.vision,onchange:(e)=>{r.vision=e.target.checked;}})),
       h("button",{class:"btn sm",type:"button",text:"Remove",onclick:()=>{rows.splice(i,1);paint();}}),
       r.id&&M.find((m)=>m.id===r.id)?h("div",{class:"st "+(r.up?"up":"dn"),text:r.up?"answering · serving "+r.serving+(r.why?" · "+r.why:""):"not answering: "+(r.why||"")}):null)),
-    h("div",{class:"row"},h("button",{class:"btn",type:"button",text:"Add a model",onclick:()=>{rows.push({name:"",base:"",model:"",api_key:"",ctx:32768,vision:false});paint();}})),
+    h("div",{class:"row"},h("button",{class:"btn",type:"button",text:"Add a model",onclick:()=>{rows.push({name:"",base:"",model:"",api_key:"",ctx:32768,vision:false,effort:""});paint();}})),
     h("h3",{style:"margin-top:18px",text:"Web search (optional)"}),
     h("p",{text:"With a search source set, a \u201cLook things up\u201d switch appears: a model may name up to 3 searches before it answers, and the desk reads up to 4 of the pages found. Without one, models work only from what you give them."}),
     h("div",{class:"row",style:"margin-top:0"},
@@ -424,7 +433,7 @@ function modelsDialog(){
     h("div",{class:"row"},
       h("button",{class:"btn go",type:"button",style:"margin-left:auto",disabled:DEMO,text:DEMO?"The demo's list is fixed":"Save",onclick:async()=>{
         try{if(!sr.provider&&SEARCH.provider)await api("/api/search-config",{search:{provider:""}});
-          await api("/api/models",{models:rows.map((r)=>{const o={id:r.id,name:r.name,base:r.base,model:r.model,ctx:r.ctx,vision:!!r.vision,extra:r.extra||{}};if(r.api_key)o.api_key=r.api_key;return o;})});
+          await api("/api/models",{models:rows.map((r)=>{const o={id:r.id,name:r.name,base:r.base,model:r.model,ctx:r.ctx,vision:!!r.vision,extra:withEffort(r.extra,r.effort||"")};if(r.api_key)o.api_key=r.api_key;return o;})});
           d.close();S.picks=null;await loadModels();say("model list saved");}
         catch(e){alert("Could not save: "+e.message);}}}),
       h("button",{class:"btn",type:"button",text:"Close",onclick:()=>d.close()})),

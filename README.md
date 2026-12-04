@@ -45,8 +45,10 @@ pages found (6,000 characters of each) and gives them to the model as labelled s
 ## Models that think
 
 A model that thinks before it answers can spend its whole allowance (6,000 tokens an answer) thinking; the page then
-says so. To lower a model's thinking effort, add what its server takes to that model's row in `config.json`, under
-`extra`: it is sent with every request. For example, for a Qwen model on vLLM or SGLang:
+says so. Set **Thinking** for that model on the Models screen (off, low, medium, high); medium is a good start.
+It is sent as `chat_template_kwargs`, which vLLM, SGLang and llama.cpp hand to the model's template. Leave it at
+"as the server sets it" for a server that refuses fields it does not know. Anything else a server needs can go in
+that model's row in `config.json`, under `extra`, which is sent with every request:
 
     "extra": {"chat_template_kwargs": {"reasoning_effort": "medium"}}
 
