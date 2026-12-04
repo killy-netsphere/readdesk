@@ -166,7 +166,13 @@ async function addFiles(list){
       const p={kind:"doc",url:"",author:"your file",title:f.name.slice(0,140),text:"",media:[]};
       if(/^image\/(png|jpeg|webp|gif)$/.test(f.type)){if(f.size>30e6)throw new Error("over 30 MB");p.img=await readImage(f);}
       else{
-        if(/\.(pdf|docx?|pptx?|xlsx?|od[tsp]|rtf|epub)$/i.test(f.name))throw new Error("this version reads text files and pictures; save it as text or Markdown first");
+        if(/\.pdf$/i.test(f.name)||f.type==="application/pdf"){
+          if(f.size>40e6)throw new Error("over 40 MB");
+          const r=await fetch("/api/pdf",{method:"POST",headers:{"X-Desk-Token":TOKEN,"Content-Type":"application/pdf"},body:f}),j=await r.json().catch(()=>null);
+          if(!r.ok)throw new Error(j&&j.error||"HTTP "+r.status);
+          p.text=j.text;p.cut=j.cut;p.pages=j.pages;addItem(p);n++;continue;
+        }
+        if(/\.(docx?|pptx?|xlsx?|od[tsp]|rtf|epub)$/i.test(f.name))throw new Error("this version reads text files, PDFs and pictures; save it as PDF or text first");
         if(f.size>8e6)throw new Error("over 8 MB");
         const buf=new Uint8Array(await f.arrayBuffer());if(buf.subarray(0,8192).includes(0))throw new Error("not a text file");
         const t=new TextDecoder("utf-8").decode(buf);p.text=t.slice(0,DOC);p.cut=t.length>DOC;
@@ -252,7 +258,7 @@ async function run(n){
     const ask=(np)=>block(p,np,lim)+"\n\n"+(parent?ch.map((c,i)=>(c.ask?"(The operator had asked "+c.name+": "+c.ask+")\n":"")+"<answer by=\""+c.name+"\""+(i?" reviewing=\""+ch[i-1].name+"\"":"")+">\n"+String(c.c).slice(0,per)+"\n</answer>"+srcNote(c)).join("\n\n")+"\n\n"+reviewAsk(parent.name,ch.length,n.ask,p):analyseAsk(n.ask,p))+web;
     const sys="You are \""+m.name+"\", one analyst on a desk that reads posts, web pages and documents for its operator. You work alone on this: you have not seen any other analyst's answer"+(parent?" except the one you are given":"")+". Be direct and specific. Write your answer only, with no name in front of it.";
     const msgs=(np)=>[{role:"system",content:sys},{role:"user",content:np?[{type:"text",text:ask(np)}].concat(im.slice(0,np).map((d)=>({type:"image_url",image_url:{url:d}}))):ask(0)}];
-    const call=async(np)=>{const r=await fetch("/api/chat",{method:"POST",signal:ab.signal,headers:{"X-Desk-Token":TOKEN,"Content-Type":"application/json"},body:JSON.stringify({model:m.id,messages:msgs(np),max_tokens:6000,temperature:.3})});
+    const call=async(np,effort)=>{const r=await fetch("/api/chat",{method:"POST",signal:ab.signal,headers:{"X-Desk-Token":TOKEN,"Content-Type":"application/json"},body:JSON.stringify({model:m.id,messages:msgs(np),max_tokens:6000,temperature:.3,effort})});
       const j=await r.json().catch(()=>null);if(!r.ok)throw new Error(j&&j.error||"HTTP "+r.status);return j;};
     const post=async(path,body)=>{const r=await fetch(path,{method:"POST",signal:ab.signal,headers:{"X-Desk-Token":TOKEN,"Content-Type":"application/json"},body:JSON.stringify(body)});
       const j=await r.json().catch(()=>null);if(!r.ok)throw new Error(j&&j.error||"HTTP "+r.status);return j;};
@@ -275,10 +281,19 @@ async function run(n){
     let r;n.pics=im.length;
     try{r=await call(im.length);}
     catch(e){if(!im.length||ab.signal.aborted)throw e;n.pics=0;n.note="the model refused the pictures: answered from the text";r=await call(0);}
+    /* a reply that was ALL thinking and ran out of room: ask once more at low effort (the server does this only for a
+       model whose Thinking is set), and say so on the card */
+    const allThought=(x)=>!visible(x.c).trim()&&x.fin==="length"&&(x.thought>0||/<think>/.test(String(x.c||"")));
+    if(allThought(r)&&m.extra&&m.extra.chat_template_kwargs){
+      n.step="it only thought: asking again at low effort";const first=r;
+      r=await call(n.pics,"low");
+      if(visible(r.c).trim())n.note="the first try spent all "+(first.tok||6000)+" tokens thinking, so this answer was made at low thinking effort";
+    }
+    n.tail=visible(r.c).trim()?"":String(r.thought_tail||"");
     n.c=visible(r.c).trim();n.tok=r.tok;n.served=r.model||"";
     if(n.c&&r.fin==="length")n.note="cut at the token limit";
     const thinking=r.thought>0||/<think>/.test(String(r.c||""));
-    done(n.c?"":thinking&&r.fin==="length"?"the model spent its whole allowance ("+(r.tok||6000)+" tokens) thinking and wrote no answer: on the Models screen, set its Thinking to medium or low, then try again"
+    done(n.c?"":thinking&&r.fin==="length"?"the model spent its whole allowance ("+(r.tok||6000)+" tokens) thinking and wrote no answer"+(m.extra&&m.extra.chat_template_kwargs?", even at low effort":": on the Models screen, set its Thinking to medium or low, then try again")
       :thinking?"the model thought but wrote no answer":"the model sent back an empty reply");
   }catch(e){done(ab.signal.aborted?"stopped":String(e&&e.message||e).slice(0,240));}
 }
@@ -311,7 +326,8 @@ taAsk.value=S.ask;taRask.value=S.rask;
 function nodeEl(n,where){
   const rung=n.state==="run",long=(n.c||"").length>LONG,open=OPEN.has(n.id),k=under(n);
   const body=h("div",{class:"body"+(n.c?"":" wait")+(long&&!open?" cut":"")});
-  if(n.c)body.append(...md(n.c));else body.textContent=rung?"…":"(nothing came back)";
+  if(n.c)body.append(...md(n.c));else body.textContent=rung?"…":"(nothing came back)"+(n.tail?"\n\nWhere its thinking had got to when it ran out of room:\n… "+n.tail:"");
+  if(!n.c&&n.tail)body.style.whiteSpace="pre-wrap";
   return h("div",{class:"node"+(where==="list"&&S.focus===n.id?" foc":"")},
     h("header",null,h("b",{text:n.name}),h("span",{class:"kind",text:n.parent?"REVIEW":"ANALYSIS"}),h("span",{class:"stat"+(n.err&&!rung?" bad":""),"data-n":n.id,text:stat(n)})),
     n.ask?h("div",{class:"asked"},h("b",{text:"YOU ASKED  "}),n.ask):null,
@@ -348,7 +364,7 @@ function drawMid(){
       q?h("div",{class:"quote"},h("div",{class:"meta"},h("span",{class:"badge",text:"QUOTES"}),h("b",{text:(q.name?q.name+"  ":"")+"@"+q.author}),q.ts?h("span",{text:ago(q.ts)}):null,h("span",{text:"♥ "+q.likes.toLocaleString()}),
         h("a",{href:q.url,target:"_blank",rel:"noopener noreferrer",text:"open on X"})),h("div",{class:"full",text:q.text}),media(q,"photo from the quoted post")):null]:
     [h("div",{class:"meta"},h("span",{class:"badge",text:p.kind==="link"?"PAGE":p.img?"PICTURE":"FILE"}),h("b",{text:p.title}),
-        p.kind==="link"?h("a",{href:p.url,target:"_blank",rel:"noopener noreferrer",text:"open the page"}):null,p.text?h("span",{text:p.text.length.toLocaleString()+" characters"+(p.cut?" kept (the rest did not fit)":"")}):null),
+        p.kind==="link"?h("a",{href:p.url,target:"_blank",rel:"noopener noreferrer",text:"open the page"}):null,p.text?h("span",{text:(p.pages?p.pages+" page"+(p.pages===1?"":"s")+" · ":"")+p.text.length.toLocaleString()+" characters"+(p.cut?" kept (the rest did not fit)":"")}):null),
       p.img?h("div",{class:"thumbs"},h("img",{src:p.img,alt:"your picture"})):h("div",{class:"full box",text:p.text.slice(0,4000)+(p.text.length>4000?"\n… ("+(p.text.length-4000).toLocaleString()+" more characters go to the models, as far as each can hold them)":"")})],
     h("h2",{text:"HOW TO ANALYSE IT"}),taAsk,
     h("div",{class:"who"},l.length?l.map((m)=>h("button",{class:"chip"+(ids.has(m.id)?" on":"")+(m.up?"":" down"),type:"button","aria-pressed":ids.has(m.id)?"true":"false",title:m.up?(m.serving||"")+(m.vision?" · sees pictures":""):"not answering: "+(m.why||""),

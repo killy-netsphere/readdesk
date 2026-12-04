@@ -18,7 +18,9 @@ It opens `http://127.0.0.1:8787/`. Press **Models** and add each model server by
 
 - **Add a link.** Any public page is read as text. A link to a post on X is read with its pictures and the post it
   quotes, through `api.fxtwitter.com`, a free third-party reader (that service sees which post you asked for).
-- **Add a file.** Text files and pictures, by the button or by dropping them on the page.
+- **Add a file.** Text files, PDFs and pictures, by the button or by dropping them on the page. A PDF needs one
+  extra piece: `python -m pip install pypdf` (or a `pdftotext` on your PATH). A scanned PDF with no text layer
+  cannot be read.
 - **Analyse.** Tick models; each gets the item alone. Type the task in your own words, or leave it empty for the
   standard analysis. A model marked as seeing gets the pictures.
 - **Review.** A finished answer can be handed to the other ticked models; a review can be reviewed in turn.
@@ -55,7 +57,7 @@ that model's row in `config.json`, under `extra`, which is sent with every reque
 ## What it does not do yet
 
 - Search X.
-- Read PDF or Office files, or show a video to a model.
+- Read Office files or scanned PDFs, or show a video to a model.
 - Stream answers: an answer appears when it is finished.
 
 ## What it keeps, and where
@@ -82,12 +84,13 @@ picture host `pbs.twimg.com`, your own model servers, and, if you set one, your 
 
     python -m unittest test_server -v
 
-Fourteen tests, no internet needed. The page itself is not covered by tests: it was checked by hand in Chromium.
+Eighteen tests, no internet needed. The page itself is not covered by tests: it was checked by hand in Chromium.
 
 Tried against real servers on 2026-12-03: SGLang, vLLM, a llama.cpp-based server and Ollama, each shown a picture.
 Run on Python 3.9.13, 3.12 and 3.13. Looking things up was run for real through SearXNG; the Brave and Tavily paths
 follow their API documentation and are tested against a pretend service only, not with a real key.
-Not tried: LM Studio, hosted APIs, Firefox, Safari.
+PDF reading was run for real with pypdf 7.2.0 and with pdftotext, on small PDFs made for the test.
+Not tried: LM Studio, hosted APIs, Firefox, Safari, large or unusual PDFs.
 
 ## Licence
 

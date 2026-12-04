@@ -4,7 +4,9 @@ No internet: a pretend model server and a pretend website run on loopback. For t
 "public" by replacing publicfetch._is_public; the first test class leaves it alone and checks that loopback is refused."""
 import json
 import os
+import shutil
 import socketserver
+import sys
 import tempfile
 import threading
 import unittest
@@ -215,6 +217,11 @@ class Models(Base):
         self.assertEqual((sent["model"], sent["max_tokens"], sent["stream"], sent["chat_template_kwargs"]), ("model-two", 50, False, {"reasoning_effort": "medium"}))
         r = self.call("/api/chat", {"model": "my-model", "messages": [{"role": "user", "content": "think"}]})[1]
         self.assertEqual((r["c"], r["fin"], r["thought"], r["tok"]), ("", "length", 200, 300))          # all thinking, no answer: the page can say so
+        self.assertTrue(r["thought_tail"].endswith("hmm hmm"))
+        Upstream.seen.clear()                                                   # asked again at low effort: only the effort changes
+        self.call("/api/chat", {"model": "my-model", "messages": [{"role": "user", "content": "hi"}], "effort": "low"})
+        self.assertEqual(Upstream.seen[0][1]["chat_template_kwargs"], {"reasoning_effort": "low"})
+        self.assertNotIn("effort", Upstream.seen[0][1])
         # the model server's refusal reaches the page in its own words; an unknown model is a 404
         code, r, _ = self.call("/api/chat", {"model": "my-model", "messages": [{"role": "user", "content": "boom"}]})
         self.assertEqual(code, 502)
@@ -289,6 +296,80 @@ class Searching(Base):
         self.assertEqual(j["sources"], [])
         self.assertEqual(len(j["notes"]), 1)
         self.assertIn("could not reach SearXNG", j["notes"][0])
+
+
+def tiny_pdf(text):
+    """A one-page PDF with one line of text, built by hand so the test needs no PDF writer."""
+    stream = ("BT /F1 18 Tf 40 700 Td (" + text + ") Tj ET").encode()
+    objs = [b"<< /Type /Catalog /Pages 2 0 R >>", b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+            b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n" + stream + b"\nendstream",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    out, offs = b"%PDF-1.4\n", []
+    for i, o in enumerate(objs):
+        offs.append(len(out))
+        out += str(i + 1).encode() + b" 0 obj\n" + o + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 6\n0000000000 65535 f \n" + b"".join(("%010d 00000 n \n" % o).encode() for o in offs)
+    return out + b"trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n" + str(xref).encode() + b"\n%%EOF\n"
+
+
+class Pdf(Base):
+    def post(self, data):
+        req = urllib.request.Request(self.base + "/api/pdf", data=data, headers={"X-Desk-Token": S.TOKEN, "Content-Type": "application/pdf"})
+        try:
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=60) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    def setUp(self):
+        self.addCleanup(sys.modules.pop, "pypdf", None) if "pypdf" not in sys.modules else self.addCleanup(sys.modules.__setitem__, "pypdf", sys.modules["pypdf"])
+        self.addCleanup(setattr, S.shutil, "which", S.shutil.which)
+
+    def test_with_neither_reader_it_says_what_to_install(self):
+        sys.modules["pypdf"] = None                                             # makes "import pypdf" fail
+        S.shutil.which = lambda name: None
+        code, j = self.post(tiny_pdf("Hello from a PDF file, enough text to count."))
+        self.assertEqual(code, 400)
+        self.assertIn("pip install pypdf", j["error"])
+        self.assertEqual(self.post(b"not a pdf at all")[0], 400)
+
+    def test_with_pypdf(self):
+        class Page:
+            def __init__(self, t):
+                self.t = t
+
+            def extract_text(self):
+                return self.t
+
+        class Reader:
+            is_encrypted = False
+
+            def __init__(self, f):
+                assert f.read(4) == b"%PDF"
+                self.pages = [Page("Page one,  first line.\nSecond line."), Page(None), Page("Page three.")]
+        fake = type(sys)("pypdf")
+        fake.PdfReader = Reader
+        sys.modules["pypdf"] = fake
+        code, j = self.post(tiny_pdf("ignored by the stand-in reader"))
+        self.assertEqual((code, j["text"], j["pages"], j["reader"], j["cut"]), (200, "Page one, first line.\nSecond line.\n\nPage three.", 3, "pypdf", False))
+        Reader.is_encrypted, Reader.decrypt = True, lambda self, pw: 0
+        self.assertIn("locked with a password", self.post(tiny_pdf("x"))[1]["error"])
+        Reader.is_encrypted, fake.PdfReader = False, type("Empty", (), {"is_encrypted": False, "__init__": lambda self, f: setattr(self, "pages", [Page("")])})
+        self.assertIn("no text in it", self.post(tiny_pdf("x"))[1]["error"])
+
+    @unittest.skipUnless(shutil.which("pdftotext"), "no pdftotext on this machine")
+    def test_with_a_real_pdftotext(self):
+        sys.modules["pypdf"] = None
+        code, j = self.post(tiny_pdf("Hello from a PDF file, enough text to count."))
+        self.assertEqual((code, j.get("text"), j.get("pages"), j.get("reader")), (200, "Hello from a PDF file, enough text to count.", 1, "pdftotext"), j)
+
+    def test_the_token_is_needed(self):
+        req = urllib.request.Request(self.base + "/api/pdf", data=tiny_pdf("x"), headers={"Content-Type": "application/pdf"})
+        with self.assertRaises(urllib.error.HTTPError) as c:
+            urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=20)
+        self.assertEqual(c.exception.code, 403)
 
 
 class Demo(unittest.TestCase):

@@ -26,11 +26,15 @@ Standard library only. Python 3.9 or later.
 """
 import argparse
 import html
+import io
 import json
 import os
 import re
 import secrets
+import shutil
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -216,7 +220,12 @@ def chat(m, body):
     if m["base"] == "demo":
         return {"c": demo_reply(m, msgs), "fin": "stop", "tok": None, "model": "pretend"}
     serving = probe(m)["serving"] or m["model"]
-    sent = dict(m.get("extra") or {}, model=serving, messages=msgs, stream=False,
+    extra = dict(m.get("extra") or {})
+    if body.get("effort") == "low" and isinstance(extra.get("chat_template_kwargs"), dict):
+        # the page asks again at low effort after a reply that was all thinking; only for a model whose Thinking is set,
+        # so a server that was never sent this field is not sent it now
+        extra["chat_template_kwargs"] = dict({k: v for k, v in extra["chat_template_kwargs"].items() if k != "enable_thinking"}, reasoning_effort="low")
+    sent = dict(extra, model=serving, messages=msgs, stream=False,
                 max_tokens=max(1, min(int(body.get("max_tokens") or 4000), 64000)),
                 temperature=max(0.0, min(float(body.get("temperature") or 0), 2.0)))
     d = upstream(m, "/v1/chat/completions", sent)
@@ -225,6 +234,7 @@ def chat(m, body):
     thought = msg.get("reasoning_content") or msg.get("reasoning") or ""          # where a server puts thinking, when it separates it
     return {"c": msg.get("content") if isinstance(msg.get("content"), str) else "", "fin": str(ch.get("finish_reason") or ""),
             "thought": len(thought) if isinstance(thought, str) else 0,
+            "thought_tail": " ".join(thought[-400:].split()) if isinstance(thought, str) else "",
             "tok": (d.get("usage") or {}).get("completion_tokens"), "model": serving}
 
 
@@ -345,6 +355,59 @@ def read_link(url):
         raise ValueError("that is not a web link")
     m = re.fullmatch(r"(?:www\.|mobile\.)?(?:x|twitter)\.com", (u.hostname or "").lower()) and re.search(r"/status(?:es)?/(\d{1,25})", u.path)
     return read_x(m.group(1)) if m else read_page(url)
+
+
+# ---------------------------------------------------------------- a PDF from your own disk
+PDF_PAGES = 400
+PDF_HELP = ("reading a PDF needs one extra piece. Run:  python -m pip install pypdf   then start Read Desk again. "
+            "(If pdftotext, from Poppler or Xpdf, is on your PATH, that is used instead.)")
+
+
+def pdf_text(data):
+    """(text, pages read, which reader). The core program needs nothing installed; a PDF needs pypdf (pure Python) or a
+    pdftotext on the PATH. A PDF with no text layer (scanned pages) is refused with that reason: there is no OCR here."""
+    if not data.startswith(b"%PDF"):
+        raise ValueError("this is not a PDF file")
+    try:
+        import pypdf
+    except ImportError:
+        pypdf = None
+    if pypdf is not None:
+        try:
+            rd = pypdf.PdfReader(io.BytesIO(data))
+            if getattr(rd, "is_encrypted", False) and not rd.decrypt(""):
+                raise ValueError("the PDF is locked with a password")
+            pages = list(rd.pages)[:PDF_PAGES]
+            text, how = "\n\n".join((p.extract_text() or "") for p in pages), "pypdf"
+        except ValueError:
+            raise
+        except Exception as e:                                                 # noqa: BLE001 -- a broken file, in the library's words
+            raise ValueError("the PDF could not be read: " + (str(e) or type(e).__name__)[:160]) from None
+        n = len(pages)
+    else:
+        exe = shutil.which("pdftotext")
+        if not exe:
+            raise ValueError(PDF_HELP)
+        fd, tmp = tempfile.mkstemp(suffix=".pdf")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            r = subprocess.run([exe, "-enc", "UTF-8", "-l", str(PDF_PAGES), tmp, "-"], capture_output=True, timeout=180)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise ValueError("pdftotext could not read the PDF: " + (str(e) or type(e).__name__)[:160]) from None
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        if r.returncode != 0:
+            raise ValueError("pdftotext could not read the PDF: " + r.stderr.decode("utf-8", "replace").strip()[:160])
+        raw = r.stdout.decode("utf-8", "replace")
+        n, text, how = raw.count("\f") or 1, raw.replace("\f", "\n\n"), "pdftotext"
+    text = lines(text)
+    if len(text) < 20:
+        raise ValueError("the PDF has no text in it (scanned pages, most likely); this program does not read pictures of text")
+    return text, n, how
 
 
 # ---------------------------------------------------------------- searching the web, for a model that asked
@@ -507,6 +570,9 @@ class Handler(BaseHTTPRequestHandler):
             n = int(self.headers.get("Content-Length") or 0)
             if n > BODY_BYTES:
                 return self.send(413, {"error": "too large"})
+            if u.path == "/api/pdf":                                           # the file's own bytes, not JSON
+                text, pages, how = pdf_text(self.rfile.read(n))
+                return self.send(200, {"text": text[:PAGE_CHARS], "cut": len(text) > PAGE_CHARS, "pages": pages, "reader": how})
             body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
             if not isinstance(body, dict):
                 raise ValueError("the body must be an object")
