@@ -23,6 +23,14 @@ It opens `http://127.0.0.1:8787/`. Press **Models** and add each model server by
   standard analysis. A model marked as seeing gets the pictures.
 - **Review.** A finished answer can be handed to the other ticked models; a review can be reviewed in turn.
 
+## Models that think
+
+A model that thinks before it answers can spend its whole allowance (6,000 tokens an answer) thinking; the page then
+says so. To lower a model's thinking effort, add what its server takes to that model's row in `config.json`, under
+`extra`: it is sent with every request. For example, for a Qwen model on vLLM or SGLang:
+
+    "extra": {"chat_template_kwargs": {"reasoning_effort": "medium"}}
+
 ## What it does not do yet
 
 - Search X, or look things up on the web for a model.
@@ -55,8 +63,8 @@ picture host `pbs.twimg.com`, and your own model servers.
 
 Nine tests, no internet needed. The page itself is not covered by tests: it was checked by hand in Chromium.
 
-Tried against real servers on 2026-12-03: SGLang, vLLM and a llama.cpp-based server, each reading a real post with its
-picture. Not tried: Ollama, LM Studio, hosted APIs, Firefox, Safari, Python 3.9 itself (written for it, run on 3.12 and 3.13).
+Tried against real servers on 2026-12-03: SGLang, vLLM, a llama.cpp-based server and Ollama, each shown a picture.
+Run on Python 3.9.13, 3.12 and 3.13. Not tried: LM Studio, hosted APIs, Firefox, Safari.
 
 ## Licence
 

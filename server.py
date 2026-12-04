@@ -174,7 +174,9 @@ def chat(m, body):
     d = upstream(m, "/v1/chat/completions", sent)
     ch = (d.get("choices") or [{}])[0]
     msg = ch.get("message") or {}
+    thought = msg.get("reasoning_content") or msg.get("reasoning") or ""          # where a server puts thinking, when it separates it
     return {"c": msg.get("content") if isinstance(msg.get("content"), str) else "", "fin": str(ch.get("finish_reason") or ""),
+            "thought": len(thought) if isinstance(thought, str) else 0,
             "tok": (d.get("usage") or {}).get("completion_tokens"), "model": serving}
 
 

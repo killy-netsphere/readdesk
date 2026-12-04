@@ -81,6 +81,8 @@ class Upstream(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         Upstream.seen.append((self.headers.get("Authorization"), body))
+        if body["messages"][-1]["content"] == "think":
+            return self._send(200, {"choices": [{"message": {"content": "", "reasoning": "hmm " * 50}, "finish_reason": "length"}], "usage": {"completion_tokens": 300}})
         if body["messages"][-1]["content"] == "boom":
             return self._send(400, {"error": "Model only supports text input"})
         self._send(200, {"choices": [{"message": {"content": "<think>x</think>an answer"}, "finish_reason": "stop"}], "usage": {"completion_tokens": 5}})
@@ -191,10 +193,12 @@ class Models(Base):
         self.call("/api/models", {"models": [{"id": "my-model", "name": "My Model", "base": self.upurl, "model": "model-two", "extra": rows[0]["extra"]}]})
         Upstream.seen.clear()
         code, r, _ = self.call("/api/chat", {"model": "my-model", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 50, "temperature": 0.3})
-        self.assertEqual((code, r["c"], r["fin"], r["tok"], r["model"]), (200, "<think>x</think>an answer", "stop", 5, "model-two"))
+        self.assertEqual((code, r["c"], r["fin"], r["tok"], r["model"], r["thought"]), (200, "<think>x</think>an answer", "stop", 5, "model-two", 0))
         auth, sent = Upstream.seen[0]
         self.assertEqual(auth, "Bearer sk-secret")
         self.assertEqual((sent["model"], sent["max_tokens"], sent["stream"], sent["chat_template_kwargs"]), ("model-two", 50, False, {"reasoning_effort": "medium"}))
+        r = self.call("/api/chat", {"model": "my-model", "messages": [{"role": "user", "content": "think"}]})[1]
+        self.assertEqual((r["c"], r["fin"], r["thought"], r["tok"]), ("", "length", 200, 300))          # all thinking, no answer: the page can say so
         # the model server's refusal reaches the page in its own words; an unknown model is a 404
         code, r, _ = self.call("/api/chat", {"model": "my-model", "messages": [{"role": "user", "content": "boom"}]})
         self.assertEqual(code, 502)

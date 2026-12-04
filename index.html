@@ -250,7 +250,9 @@ async function run(n){
     catch(e){if(!im.length||ab.signal.aborted)throw e;n.pics=0;n.note="the model refused the pictures: answered from the text";r=await call(0);}
     n.c=visible(r.c).trim();n.tok=r.tok;n.served=r.model||"";
     if(n.c&&r.fin==="length")n.note="cut at the token limit";
-    done(n.c?"":"no visible answer (the whole reply was thinking, or it was empty)");
+    const thinking=r.thought>0||/<think>/.test(String(r.c||""));
+    done(n.c?"":thinking&&r.fin==="length"?"the model spent its whole allowance ("+(r.tok||6000)+" tokens) thinking and wrote no answer: lower its thinking effort (see the README), or use a model that thinks less"
+      :thinking?"the model thought but wrote no answer":"the model sent back an empty reply");
   }catch(e){done(ab.signal.aborted?"stopped":String(e&&e.message||e).slice(0,240));}
 }
 function start(p,parent,task){
